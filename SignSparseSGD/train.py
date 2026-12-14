@@ -1,3 +1,10 @@
+"""Train and evaluate CLIP with tensor-wise sparse sign updates.
+
+The two runners share this loop. The static_mask and mask_refresh options
+control when the optimizer selects coordinates. Training uses CUDA automatic
+mixed precision and logs metrics relative to the process working directory.
+"""
+
 import csv
 import os
 import clip
@@ -6,9 +13,10 @@ import time
 import torch.nn.functional as F
 from math import ceil
 from utils import *
-from torch import autocast, GradScaler    
-from optimizers.SignSparseSGD import SignSparseSGD                
+from torch import autocast, GradScaler
+from optimizers.SignSparseSGD import SignSparseSGD
 
+# Zero-based residual block indices. Unlisted positions use _default_indices.
 INDEX_POSITIONS_TEXT = {
     'top1': [11],
     'top2': [10, 11],
@@ -45,6 +53,7 @@ INDEX_POSITIONS_VISION = {
         'all': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]}
 }
 
+
 def _default_indices(num_layers: int, position: str):
     """Return a list of layer indices given the position keyword."""
     if position == 'all':
@@ -66,14 +75,20 @@ def _default_indices(num_layers: int, position: str):
         return list(range(0, num_layers // 2))
     raise ValueError(f"Unknown position keyword: {position!r}")
 
+
 def mark_as_trainable(model, args):
+    """Freeze CLIP, then enable all parameters of the requested residual blocks.
+
+    This includes attention and MLP tensors, their biases and layer norms.
+    The optimizer chooses coordinates inside these tensors after backward().
+    """
     for p in model.parameters():
         p.requires_grad = False
     trainable_sparse = []
     def _enable(blocks, indices, prefix):
         for i in indices:
             for name, p in blocks[i].named_parameters():
-                p.requires_grad = True                    
+                p.requires_grad = True
                 trainable_sparse.append((f"{prefix}[{i}].{name}", tuple(p.shape)))
     if args.encoder in ("text", "both"):
         idx = INDEX_POSITIONS_TEXT.get(args.position)
@@ -89,13 +104,21 @@ def mark_as_trainable(model, args):
     print("\n✅ Trainable Parameters in CLIP (ALL block weights sparsified):")
     for n, s in trainable_sparse:
         print(f"   {n}: {s}")
-        
+
+
 def save_clip_weights(model, save_path):
-    os.makedirs(os.path.dirname(save_path), exist_ok=True) 
+    """Save the full adapted CLIP state dictionary for later evaluation."""
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
     torch.save(model.state_dict(), save_path)
     print(f"✅ Model weights saved at: {save_path}")
 
+
 def log_time_memory_txt(args, elapsed_sec: float, peak_mem_gb: float):
+    """Write training-loop time in seconds and peak allocated CUDA memory in GiB.
+
+    Reusing a run name overwrites its timing file. The name omits learning
+    rate, density and mask settings.
+    """
     backbone = args.backbone.replace("/", "-")
     optimiser = args.optimizer.lower()
     base_dir = "time_memory_with_aug" if getattr(args, "use_aug", False) else "time_memory_without_aug"
@@ -109,8 +132,14 @@ def log_time_memory_txt(args, elapsed_sec: float, peak_mem_gb: float):
         f.write(f"Elapsed_time_seconds: {elapsed_sec:.2f}\n")
         f.write(f"Peak_gpu_memory_GB:   {peak_mem_gb:.2f}\n")
     print(f"⏱️  Time/Mem stats saved to {fname}")
-    
+
+
 def log_results_to_csv(args, epoch_idx, train_accuracy, test_accuracy, loss):
+    """Append per-epoch metrics when the optional evaluation branch is enabled.
+
+    The results directory must already exist. Base-to-new evaluation supplies
+    a triple of accuracies in place of a single test score.
+    """
     backbone = args.backbone.replace("/", "-")
     opt      = args.optimizer.lower()
     base_dir = "results_with_aug" if getattr(args, "use_aug", False) else "results_without_aug"
@@ -131,8 +160,14 @@ def log_results_to_csv(args, epoch_idx, train_accuracy, test_accuracy, loss):
             writer.writerow([epoch_idx, args.dataset, args.optimizer, args.backbone, args.seed, args.shots, train_accuracy, base_acc, new_acc, hmean, loss])
         else:
             writer.writerow([epoch_idx, args.dataset, args.optimizer, args.backbone, args.seed, args.shots, train_accuracy, test_accuracy, loss])
-            
+
+
 def log_results_txt(args, ep, tr, te, loss):
+    """Append a comma-separated summary to the protocol-specific text file.
+
+    Create results_with_aug/ or results_without_aug/ before running.
+    Transfer evaluations record epoch zero and omit training metrics via NaN.
+    """
     bb = args.backbone.replace("/", "-")
     opt = args.optimizer.lower()
     base_dir = "results_with_aug" if getattr(args, "use_aug", False) else "results_without_aug"
@@ -153,12 +188,18 @@ def log_results_txt(args, ep, tr, te, loss):
             else:
                 w.writerow(["Epoch", "Dataset", "Shots", "Seed","Train Acc", "Test Acc", "Loss"])
         if args.exp == 'base-to-new':
-            base_acc, new_acc, hmean = te     # `te` expected to be a tuple
+            base_acc, new_acc, hmean = te
             w.writerow([ep, args.dataset, args.shots, args.seed, tr, base_acc, new_acc, hmean, loss])
         else:
             w.writerow([ep, args.dataset, args.shots, args.seed, tr, te, loss])
-        
+
+
 def evaluate_CLIP(clip_model, loader, dataset, device):
+    """Return top-1 accuracy in percent over all classes.
+
+    Encode the first prompt template once per class. The largest cosine
+    similarity determines the predicted label for each image.
+    """
     clip_model.eval()
     with torch.no_grad():
         template = dataset.template[0]
@@ -177,7 +218,14 @@ def evaluate_CLIP(clip_model, loader, dataset, device):
             tot_samples += len(cosine_similarity)
     return acc / tot_samples
 
+
 def evaluate_CLIP_base_new(model, loader, dataset, device):
+    """Return base accuracy, new accuracy and their harmonic mean in percent.
+
+    Restrict each prediction to the image's class partition. The two index
+    maps convert original labels to local column indices, with -1 marking
+    classes outside that partition.
+    """
     model.eval()
     tmpl = dataset.template[0]
     base_names = [dataset.classnames[i] for i in dataset.base_cls]
@@ -213,20 +261,31 @@ def evaluate_CLIP_base_new(model, loader, dataset, device):
     hmean = 2 * acc_b * acc_n / max(acc_b + acc_n, 1)
     return acc_b, acc_n, hmean
 
+
 def run_clip(args, clip_model, logit_scale, dataset, train_loader, test_loader, val_loader):
+    """Evaluate pretrained CLIP, then load a checkpoint or adapt for max_epochs.
+
+    Training uses a fixed logit scale of 100 from main.py. Base-to-new
+    training uses only the base prompts. Evaluation uses cosine similarity.
+    The final epoch determines the reported result. Only the few-shot
+    training path saves a full model checkpoint.
+
+    The optional per-epoch evaluation branch uses test_loader. The val_loader
+    argument is retained for compatibility and is unused.
+    """
     VALIDATION = False
     clip_model.eval()
-    
+
     if args.exp == "base-to-new":
         acc_test = evaluate_CLIP_base_new(clip_model, test_loader, dataset, args.device)
         acc_base, acc_new, hmean = acc_test[0], acc_test[1], acc_test[2]
         print(f"Zero-shot CLIP's : 🌱 Base acc: {acc_base:.2f} | 🆕 New acc: {acc_new:.2f} | H-Mean: {hmean:.2f}")
     zs_acc = evaluate_CLIP(clip_model, test_loader, dataset, args.device)
     print("\n**** Zero-shot CLIP's test accuracy: {:.2f}. ****\n".format(zs_acc))
-    
+
     clip_model = clip_model.to(args.device)
     torch.cuda.empty_cache()
-    
+
     if args.eval_only:
         weight_path = (args.weight_file if getattr(args, "weight_file", None) else os.path.join(args.save_path, f"dataset_{args.dataset}_shots_{args.shots}_backbone_{args.backbone.replace('/','-')}_opt_{args.optimizer.lower()}_seed_{args.seed}.pt"))
         load_clip_weights(clip_model, weight_path, args.device)
@@ -240,35 +299,36 @@ def run_clip(args, clip_model, logit_scale, dataset, train_loader, test_loader, 
         if args.exp in ["cross-transfer", "domain-generalization"]:
             log_results_txt(args, ep=0, tr=float('nan'), te=acc_test, loss=float('nan'))
         return
-    
+
     mark_as_trainable(clip_model, args)
     params = [
         {'params': [param for param in clip_model.parameters() if param.requires_grad], 'dense': False}
     ]
+    # Both variants use this class. args.optimizer is a label in output names.
     optimizer = SignSparseSGD(params, lr=args.lr, density_ratio=args.density_ratio, static_mask=args.static_mask, sparse_mode=args.sparse_mode, mask_refresh=args.mask_refresh)
-    scaler = GradScaler("cuda")                       
+    scaler = GradScaler("cuda")
     epoch_idx = 0
-    tmpl = dataset.template[0] 
+    tmpl = dataset.template[0]
     tokens_all  = clip.tokenize([tmpl.format(c.replace('_',' ')) for c in dataset.classnames]).to(args.device)
 
-    # For B2N training: compact base-class indexing
+    # Align original base labels with the compact base-prompt matrix.
     if args.exp == "base-to-new":
         base_names = [dataset.classnames[i] for i in dataset.base_cls]
         tokens_base = clip.tokenize([tmpl.format(c.replace('_',' ')) for c in base_names]).to(args.device)
         id_map = torch.full((len(dataset.classnames),), -1, dtype=torch.long, device=args.device)
         id_map[torch.tensor(dataset.base_cls, device=args.device)] = torch.arange(len(dataset.base_cls), device=args.device)
-    
-    # ─────────── time & memory bookkeeping ───────────
+
+    # Exclude the initial zero-shot pass and final evaluation from the timer.
     start_time = time.perf_counter()
     torch.cuda.reset_peak_memory_stats(args.device)
-    
-    # ────────────────────── Training ──────────────────────
+
     while epoch_idx < args.max_epochs:
         epoch_idx += 1
         clip_model.train()
         train_accuracy, tot_samples, loss_epoch = 0, 0, 0.0
         for images, target in train_loader:
             images, target = images.to(args.device), target.to(args.device)
+            # Cache token IDs only. The text encoder can change at every step.
             with autocast("cuda"):
                 image_features = clip_model.encode_image(images)
                 image_features = image_features / image_features.norm(dim=-1, keepdim=True)
@@ -278,7 +338,7 @@ def run_clip(args, clip_model, logit_scale, dataset, train_loader, test_loader, 
                     logits = logit_scale * (image_features @ tf_base.t())
                     target_b = id_map[target]
                     loss = F.cross_entropy(logits, target_b)
-                    train_accuracy += cls_acc(logits, target_b) * target.size(0)  
+                    train_accuracy += cls_acc(logits, target_b) * target.size(0)
                 else:
                     tf_all = clip_model.encode_text(tokens_all)
                     tf_all = tf_all / tf_all.norm(dim=-1, keepdim=True)
@@ -286,9 +346,11 @@ def run_clip(args, clip_model, logit_scale, dataset, train_loader, test_loader, 
                     loss = F.cross_entropy(logits, target)
                     train_accuracy += cls_acc(logits, target) * target.size(0)
             optimizer.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()    
-            scaler.unscale_(optimizer)           
-            scaler.step(optimizer)                         
+            scaler.scale(loss).backward()
+            # Rank unscaled gradients. GradScaler skips the optimizer entirely
+            # for nonfinite gradients, so those batches do not advance the mask.
+            scaler.unscale_(optimizer)
+            scaler.step(optimizer)
             scaler.update()
             loss_epoch += loss.item() * target.size(0)
             tot_samples += target.size(0)
@@ -305,29 +367,27 @@ def run_clip(args, clip_model, logit_scale, dataset, train_loader, test_loader, 
                 print(f"[Epoch {epoch_idx:02d}] Train Acc: {train_accuracy:.2f}, Val Acc: {acc_test:.2f}, Loss: {loss_epoch:.4f}")
             log_results_to_csv(args, epoch_idx, train_accuracy, acc_test, loss_epoch)
         else:
-            print(f"[Epoch {epoch_idx:02d}] Train Acc: {train_accuracy:.2f},  Loss {loss_epoch:.4f}") 
-    
-    # ─────────── write time & memory log ─────────────
+            print(f"[Epoch {epoch_idx:02d}] Train Acc: {train_accuracy:.2f},  Loss {loss_epoch:.4f}")
+
     elapsed = time.perf_counter() - start_time
     peak_mem_bytes = torch.cuda.max_memory_allocated(args.device)
     peak_mem_gb = peak_mem_bytes / (1024 ** 3)
     log_time_memory_txt(args, elapsed, peak_mem_gb)
-    
-    # ---------- Base–to–New evaluation & logging ---------------------------
+
+    # Score the final model under the selected evaluation protocol.
     clip_model.eval()
     if args.exp == "base-to-new":
         acc_test = evaluate_CLIP_base_new(clip_model, test_loader, dataset, args.device)
         acc_base, acc_new, hmean = acc_test[0], acc_test[1], acc_test[2]
         print(f"🌱 Base acc: {acc_base:.2f} | 🆕 New acc: {acc_new:.2f} | H-Mean: {hmean:.2f}")
     else:
-        acc_test = evaluate_CLIP(clip_model, test_loader, dataset, args.device)      
+        acc_test = evaluate_CLIP(clip_model, test_loader, dataset, args.device)
         print(f"**** Final test accuracy: {acc_test:.2f}. ****\n")
     log_results_txt(args, epoch_idx, train_accuracy, acc_test, loss_epoch)
     if (args.save_path is not None) and (args.exp == "few-shot"):
         backbone = args.backbone.replace("/", "-")
-        opt = args.optimizer.lower()  
+        opt = args.optimizer.lower()
         fname = f"dataset_{args.dataset}_shots_{args.shots}_backbone_{backbone}_opt_{opt}_seed_{args.seed}.pt"
         save_path = os.path.join(args.save_path, fname)
         save_clip_weights(clip_model, save_path)
         print(f"✓ Weights saved to {save_path}")
-

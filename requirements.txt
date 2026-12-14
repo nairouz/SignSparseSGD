@@ -1,0 +1,10 @@
+# For CUDA training, install the matching PyTorch wheels first (see README).
+torch==2.5.1
+torchvision==0.20.1
+numpy
+scipy
+Pillow
+ftfy
+regex
+tqdm
+gdown

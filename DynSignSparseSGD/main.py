@@ -1,3 +1,8 @@
+"""Prepare a few-shot CLIP dataset and run one training or evaluation job.
+
+See docs/DATASETS.md at the repository root for image paths and split files.
+"""
+
 import torch
 import torchvision.transforms as transforms
 import clip
@@ -8,11 +13,15 @@ from run_utils import *
 from train import run_clip
 from pathlib import Path
 import json
-import torchvision 
+import torchvision
 import os, getpass
 
+
 def main():
+    """Build loaders for the requested protocol and pass them to run_clip."""
     args = get_arguments()
+    # In transfer experiments the checkpoint comes from the source dataset.
+    # The dataset loaded below is the evaluation target.
     if args.exp in ['domain-generalization', 'cross-transfer']:
         args.eval_only = True
         if args.weight_file is None:
@@ -24,31 +33,33 @@ def main():
     logit_scale = 100
     print("Preparing dataset.")
     dataset = build_dataset(args.dataset, args.root_path, args.shots, preprocess)
-    
-    # ---------- BASE–TO–NEW preparation ----------------------------------
+
+    # Keep original class IDs so the test set can still cover both partitions.
     if args.exp == "base-to-new":
         split_path = Path(args.split_dir).expanduser() / f"{args.dataset}_seed_{args.seed}.json"
         if not split_path.is_file():
-            raise FileNotFoundError(f"❌ Split file not found: {split_path}\n Make sure you generated it with make_b2n_splits.py and passed --split_dir correctly.")
+            raise FileNotFoundError(f"Missing class partition at {split_path}. See docs/DATASETS.md for the split format and --split_dir.")
         with open(split_path) as f:
             split = json.load(f)
         base_cls, new_cls = split["base"], split["new"]
-        # ---- keep only Base classes for training -------------------------
+
+        # ImageFolder stores (path, class_id) pairs. Other loaders use Datum objects.
         def _get_label(sample):
             return sample.label if hasattr(sample, "label") else sample[1]
 
         if isinstance(dataset.train_x, torchvision.datasets.ImageFolder):
             new_samples = [(p, y) for (p, y) in dataset.train_x.samples if y in base_cls]
             dataset.train_x.samples = new_samples
-            dataset.train_x.imgs    = new_samples           
+            dataset.train_x.imgs    = new_samples
             dataset.train_x.targets = [y for _, y in new_samples]
         else:
             dataset.train_x[:] = [s for s in dataset.train_x if _get_label(s) in base_cls]
 
-        # expose split to evaluator
+        # The evaluator maps each partition to its own text-feature columns.
         dataset.base_cls, dataset.new_cls = base_cls, new_cls
-        
-    # ---------------------- Preparing Dataloaders  -------------------------
+
+    # ImageNet applies its transforms inside ImageFolder. The remaining
+    # datasets select the training transform below using --use_aug.
     if args.dataset == 'imagenet':
         val_loader = torch.utils.data.DataLoader(dataset.val, batch_size=256, num_workers=8, shuffle=False, pin_memory=True)
         test_loader = torch.utils.data.DataLoader(dataset.test, batch_size=256, num_workers=8, shuffle=False, pin_memory=True)
@@ -56,7 +67,7 @@ def main():
         val_loader = build_data_loader(data_source=dataset.val, batch_size=256, is_train=False, tfm=preprocess, shuffle=False,  num_workers=8)
         test_loader = build_data_loader(data_source=dataset.test, batch_size=256, is_train=False, tfm=preprocess, shuffle=False,  num_workers=8)
     train_loader = None
-    
+
     if not args.eval_only:
         train_transform = transforms.Compose([
             transforms.RandomResizedCrop(size=224, scale=(0.08, 1), interpolation=transforms.InterpolationMode.BICUBIC),
@@ -70,5 +81,7 @@ def main():
             train_tfm = train_transform if args.use_aug else preprocess
             train_loader = build_data_loader(data_source=dataset.train_x, batch_size=args.batch_size, tfm=train_tfm, is_train=True, shuffle=True, num_workers=8)
     run_clip(args, clip_model, logit_scale, dataset, train_loader, test_loader, val_loader)
+
+
 if __name__ == '__main__':
     main()

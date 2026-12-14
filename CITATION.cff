@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use SignSparseSGD or DynSignSparseSGD, please cite the AAAI paper below."
+title: "SignSparseSGD and DynSignSparseSGD"
+type: software
+authors:
+  - family-names: Mrabah
+    given-names: Nairouz
+  - family-names: Ben Ayed
+    given-names: Ismail
+  - family-names: Hosseini
+    given-names: Mahdi S.
+  - family-names: Granger
+    given-names: Eric
+repository-code: "https://github.com/nairouz/SignSparseSGD"
+preferred-citation:
+  type: conference-paper
+  title: "On the Few-Shot Adaptation of Vision-Language Models: A Few Gradient Signs Are All You Need"
+  authors:
+    - family-names: Mrabah
+      given-names: Nairouz
+    - family-names: Ben Ayed
+      given-names: Ismail
+    - family-names: Hosseini
+      given-names: Mahdi S.
+    - family-names: Granger
+      given-names: Eric
+  collection-title: "Proceedings of the AAAI Conference on Artificial Intelligence"
+  year: 2027
+  url: "https://arxiv.org/abs/2611.08800"
