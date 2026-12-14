@@ -3,6 +3,8 @@
 **[On the Few-Shot Adaptation of Vision-Language Models: A Few Gradient Signs Are All You Need](https://arxiv.org/abs/2611.08800)**  
 Nairouz Mrabah, Ismail Ben Ayed, Mahdi S. Hosseini and Eric Granger · AAAI 2027
 
+[Supplementary material (PDF)](Supplementary.pdf)
+
 The two optimizers select coordinates by absolute gradient magnitude within each trainable tensor. They use the current gradient signs to update the selected coordinates. [SignSparseSGD](SignSparseSGD/optimizers/SignSparseSGD.py) fixes the mask at the first successful optimizer step. [DynSignSparseSGD](DynSignSparseSGD/optimizers/SignSparseSGD.py) recomputes it at each step.
 
 ## Setup
