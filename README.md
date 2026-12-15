@@ -39,7 +39,7 @@ Mean top-1 accuracy (%) in the all-to-all setting across **11 datasets** and **t
 | ViT-L/14 | SignSparseSGD | 77.8 | 80.6 | 82.3 | 84.4 | 86.4 |
 | ViT-L/14 | DynSignSparseSGD | **78.5** | **81.1** | **83.1** | **85.1** | **87.1** |
 
-[Appendix J](Supplementary.pdf#page=39) reports per-dataset results and base-to-new evaluation. [Appendix T](Supplementary.pdf#page=91) covers cross-dataset transfer, training costs, checkpoint storage and gradient diagnostics.
+[Appendix J](Supplementary.pdf#page=38) reports per-dataset results and base-to-new evaluation. [Appendix E](Supplementary.pdf#page=18) covers training time and memory use.
 
 ## Quick start
 
